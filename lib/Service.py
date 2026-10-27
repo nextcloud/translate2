@@ -27,8 +27,12 @@ _NO_SPACE_LANGUAGES = {"zh", "yue", "ja", "th", "my", "km", "lo", "bo", "dz", "s
 _DEFAULT_MAX_INPUT_LENGTH = 256
 
 # A sentence ends at a terminator (plus closing quotes/brackets) followed by whitespace, so that decimals
-# and URLs are not split, or at a terminator of a script that does not put whitespace between sentences.
-_SENTENCE_END = re.compile(r"[.!?][\"'\u201d\u2019)\]]*(?=\s)|[\u3002\uff01\uff1f]")
+# and URLs are not split, or at a terminator of a script that does not need whitespace after it:
+# CJK, Devanagari danda, Myanmar, Khmer, Tibetan, Ethiopic, Armenian and Arabic/Urdu full stops and question marks
+_SENTENCE_END = re.compile(
+    r"[.!?][\"'\u201d\u2019)\]]*(?=\s)"
+    r"|[\u3002\uff01\uff1f\uff61\u0964\u0965\u104b\u17d4\u17d5\u0f0d\u0f0e\u1362\u0589\u061f\u06d4]"
+)
 _BYTE_PIECE = re.compile(r"<0x[0-9A-F]{2}>")
 _WORD_START = "\u2581"
 
