@@ -159,9 +159,7 @@ class Service:
         if not chunks:
             return ""
 
-        target_base = target_language.split("_")[0].lower()
-
-        separator = "" if target_base in _NO_SPACE_LANGUAGES else " "
+        separator = "" if target_language in _NO_SPACE_LANGUAGES else " "
         return separator.join(chunks)
 
     def translate(self, data: TranslateRequest) -> str:
