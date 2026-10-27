@@ -2,4 +2,5 @@ fastapi
 ctranslate2
 huggingface_hub
 nc_py_api[app]>=0.22.0
+regex
 sentencepiece

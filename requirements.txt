@@ -25,6 +25,7 @@ pydantic_core>=2.41.4
 python-dotenv>=1.2.1
 PyYAML>=6.0.3
 qh3>=1.5.5
+regex>=2026.9.29
 sentencepiece>=0.2.1
 setuptools>=80.9.0
 shellingham>=1.5.4

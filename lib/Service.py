@@ -8,13 +8,13 @@ import json
 import logging
 import os
 import re
-import unicodedata
 from collections.abc import Sequence
 from copy import deepcopy
 from time import perf_counter
 from typing import NamedTuple, TypedDict
 
 import ctranslate2
+import regex
 from nc_py_api.ex_app import setup_nextcloud_logging
 from sentencepiece import SentencePieceProcessor
 from util import clean_text
@@ -49,25 +49,7 @@ def _tokenize(tokenizer: SentencePieceProcessor, text: str) -> list[_Piece]:
     return [_Piece(p.piece, p.surface, p.begin) for p in tokenizer.EncodeAsImmutableProto(text).pieces]
 
 
-def _continues_grapheme(prev: str, cur: str) -> bool:
-    """Return True if `cur` starts inside the grapheme cluster that `prev` ends in.
-
-    Covers combining marks (e.g. Thai, Indic and Khmer vowel signs), zero-width joiners,
-    variation selectors, emoji skin tone modifiers and regional indicator (flag) pairs.
-    """
-    if not prev or not cur:
-        return False
-    first, last = cur[0], prev[-1]
-    return (
-        unicodedata.category(first) in ("Mn", "Mc", "Me")
-        or first in "\u200d\ufe0e\ufe0f"
-        or "\U0001f3fb" <= first <= "\U0001f3ff"
-        or last == "\u200d"
-        or ("\U0001f1e6" <= last <= "\U0001f1ff" and "\U0001f1e6" <= first <= "\U0001f1ff")
-    )
-
-
-def _can_cut_before(pieces: Sequence[_Piece], i: int) -> bool:
+def _can_cut_before(pieces: Sequence[_Piece], i: int, grapheme_starts: set[int]) -> bool:
     """Return False if a cut before pieces[i] would split a character or a grapheme cluster.
 
     Characters missing from the vocabulary are encoded as a run of byte pieces,
@@ -76,7 +58,7 @@ def _can_cut_before(pieces: Sequence[_Piece], i: int) -> bool:
     prev = pieces[i - 1]
     if _BYTE_PIECE.fullmatch(prev.piece) and not prev.surface:
         return False
-    return not _continues_grapheme(prev.surface, pieces[i].surface)
+    return pieces[i].begin in grapheme_starts
 
 
 def _chunk_pieces(text: str, pieces: Sequence[_Piece], max_tokens: int) -> list[list[str]]:
@@ -86,6 +68,10 @@ def _chunk_pieces(text: str, pieces: Sequence[_Piece], max_tokens: int) -> list[
     boundary, else at the last token boundary that does not split a character.
     """
     sentence_ends = {m.end() for m in _SENTENCE_END.finditer(text)}
+    grapheme_starts = {m.start() for m in regex.finditer(r"\X", text)}
+
+    def can_cut(i: int) -> bool:
+        return _can_cut_before(pieces, i, grapheme_starts)
 
     def at_sentence(i: int) -> bool:
         return pieces[i].begin in sentence_ends
@@ -98,9 +84,9 @@ def _chunk_pieces(text: str, pieces: Sequence[_Piece], max_tokens: int) -> list[
     while len(pieces) - start > max_tokens:
         candidates = range(start + max_tokens, start, -1)
         cut = (
-            next((i for i in candidates if at_sentence(i) and _can_cut_before(pieces, i)), None)
-            or next((i for i in candidates if at_word(i) and _can_cut_before(pieces, i)), None)
-            or next((i for i in candidates if _can_cut_before(pieces, i)), None)
+            next((i for i in candidates if at_sentence(i) and can_cut(i)), None)
+            or next((i for i in candidates if at_word(i) and can_cut(i)), None)
+            or next((i for i in candidates if can_cut(i)), None)
             or start + max_tokens
         )
         chunks.append([p.piece for p in pieces[start:cut]])
