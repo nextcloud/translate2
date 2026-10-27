@@ -179,13 +179,14 @@ class Service:
                 else [cleaned]
             )
 
-            all_input_tokens = [
+            # a generator lets translate_iterable stream and prefetch batches instead of materialising every chunk
+            all_input_tokens = (
                 self.tokenizer.Encode(
                     f"<2{data['target_language']}> {chunk}",
                     out_type=str,
                 )
                 for chunk in chunks
-            ]
+            )
 
             results = list(self.translator.translate_iterable(
                 all_input_tokens,
