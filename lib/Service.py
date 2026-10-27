@@ -187,12 +187,10 @@ class Service:
                 for chunk in chunks
             ]
 
-            inference_config = dict(self.config["inference"])
-
             results = list(self.translator.translate_iterable(
                 all_input_tokens,
                 batch_type="tokens",
-                **inference_config,
+                **self.config["inference"],
             ))
 
             if len(results) != len(chunks) or any(len(r.hypotheses) == 0 for r in results):
