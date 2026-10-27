@@ -8,9 +8,10 @@ import json
 import logging
 import os
 import re
+from collections.abc import Sequence
 from copy import deepcopy
 from time import perf_counter
-from typing import TypedDict
+from typing import NamedTuple, TypedDict
 
 import ctranslate2
 from nc_py_api.ex_app import setup_nextcloud_logging
@@ -22,20 +23,65 @@ logger = logging.getLogger(os.environ["APP_ID"] + __name__)
 # Languages that do not use spaces between words
 _NO_SPACE_LANGUAGES = {"zh", "yue", "ja", "th", "my", "km", "lo", "bo", "dz", "shn"}
 
+# Max. sequence length of the MADLAD-400 MT models (arXiv:2309.04662, Table 13)
+_DEFAULT_MAX_INPUT_LENGTH = 256
 
-def _is_no_space_text(text: str) -> bool:
-    """Return True when the source text appears to use a no-space writing system.
+# A sentence ends at a terminator (plus closing quotes/brackets) followed by whitespace, so that decimals
+# and URLs are not split, or at a terminator of a script that does not put whitespace between sentences.
+_SENTENCE_END = re.compile(r"[.!?][\"'\u201d\u2019)\]]*(?=\s)|[\u3002\uff01\uff1f]")
+_BYTE_PIECE = re.compile(r"<0x[0-9A-F]{2}>")
+_WORD_START = "\u2581"
 
-    Since the origin language is always "detect_language",
-    we inspect the text itself. A whitespace ratio below 5% is
-    treated as no-space text, which helps identify languages
-    such as Chinese, Japanese, Thai, and few more.
+
+class _Piece(NamedTuple):
+    piece: str
+    surface: str
+    begin: int
+
+
+def _tokenize(tokenizer: SentencePieceProcessor, text: str) -> list[_Piece]:
+    # copy the fields out: the proto pieces are invalid once the proto is garbage collected
+    return [_Piece(p.piece, p.surface, p.begin) for p in tokenizer.EncodeAsImmutableProto(text).pieces]
+
+
+def _can_cut_before(pieces: Sequence[_Piece], i: int) -> bool:
+    """Return False if a cut before pieces[i] would split a character.
+
+    Characters missing from the vocabulary are encoded as a run of byte pieces,
+    and only the last piece of the run carries the character as its surface.
     """
-    stripped = text.strip()
-    if not stripped:
-        return False
-    space_count = stripped.count(" ") + stripped.count("\t") + stripped.count("\n")
-    return (space_count / len(stripped)) < 0.05
+    prev = pieces[i - 1]
+    return not (_BYTE_PIECE.fullmatch(prev.piece) and not prev.surface)
+
+
+def _chunk_pieces(text: str, pieces: Sequence[_Piece], max_tokens: int) -> list[list[str]]:
+    """Split the SentencePiece pieces of `text` into chunks of at most `max_tokens` tokens.
+
+    Each cut is placed at the last sentence boundary that fits, else at the last word
+    boundary, else at the last token boundary that does not split a character.
+    """
+    sentence_ends = {m.end() for m in _SENTENCE_END.finditer(text)}
+
+    def at_sentence(i: int) -> bool:
+        return pieces[i].begin in sentence_ends
+
+    def at_word(i: int) -> bool:
+        return pieces[i].piece.startswith(_WORD_START)
+
+    chunks: list[list[str]] = []
+    start = 0
+    while len(pieces) - start > max_tokens:
+        candidates = range(start + max_tokens, start, -1)
+        cut = (
+            next((i for i in candidates if at_sentence(i) and _can_cut_before(pieces, i)), None)
+            or next((i for i in candidates if at_word(i) and _can_cut_before(pieces, i)), None)
+            or next((i for i in candidates if _can_cut_before(pieces, i)), None)
+            or start + max_tokens
+        )
+        chunks.append([p.piece for p in pieces[start:cut]])
+        start = cut
+    chunks.append([p.piece for p in pieces[start:]])
+    return chunks
 
 
 class ServiceException(Exception):
@@ -98,56 +144,6 @@ class Service:
         except Exception as e:
             raise ServiceException("Error loading the translation model") from e
 
-    def _chunk_text(self, text: str, max_units: int, is_no_space: bool = False) -> list[str]:
-        """Split text into sentence-boundary chunks of a maximum size.
-
-        Space-delimited text is split by words, while no-space text is split by
-        characters. Sentence boundaries are preserved where possible, using
-        standard punctuation for space-delimited text and
-        CJK (Chinese, Japanese, and Korean-alike languages) punctuation for no-space text.
-        """
-        # Keep sentence punctuation attached to the preceding sentence.
-        # For no-space text (CJK etc.) use `\s*` because sentences run together without
-        # whitespace. For all other text use `\s+`.
-        sentences = (
-            re.split(r"(?<=[\u3002\uff01\uff1f])\s*", text)
-            if is_no_space
-            else re.split(r"(?<=[.!?])\s+", text)
-        )
-
-        chunks: list[str] = []
-        current_parts: list[str] = []
-        current_count = 0
-        sep = "" if is_no_space else " "
-
-        for sentence in sentences:
-            unit_count = len(sentence) if is_no_space else len(sentence.split())
-            if unit_count == 0:
-                continue
-
-            if current_count + unit_count > max_units and current_parts:
-                chunks.append(sep.join(current_parts))
-                current_parts = []
-                current_count = 0
-
-            if unit_count > max_units:
-                if is_no_space:
-                    for i in range(0, len(sentence), max_units):
-                        chunks.append(sentence[i:i + max_units])
-                else:
-                    words = sentence.split()
-                    for i in range(0, len(words), max_units):
-                        chunks.append(" ".join(words[i:i + max_units]))
-                continue
-
-            current_parts.append(sentence)
-            current_count += unit_count
-
-        if current_parts:
-            chunks.append(sep.join(current_parts))
-
-        return chunks if chunks else [text]
-
     def _join_chunks(self, chunks: list[str], target_language: str) -> str:
         """Join translated chunks respecting language-specific rules.
 
@@ -168,25 +164,12 @@ class Service:
         try:
             start = perf_counter()
             cleaned = clean_text(data["input"])
-            chunking = self.config.get("chunking", {})
-            chunk_threshold = chunking.get("chunk_threshold", 256)
-            chunk_size = chunking.get("chunk_size", 80)
-            is_no_space_source = _is_no_space_text(cleaned)
-            input_token_count = len(self.tokenizer.Encode(cleaned, out_type=str))
-            chunks = (
-                self._chunk_text(cleaned, chunk_size, is_no_space=is_no_space_source)
-                if input_token_count > chunk_threshold
-                else [cleaned]
-            )
+            max_input_length = self.config["inference"].get("max_input_length", _DEFAULT_MAX_INPUT_LENGTH)
+            prefix = self.tokenizer.Encode(f"<2{data['target_language']}>", out_type=str)
+            chunks = _chunk_pieces(cleaned, _tokenize(self.tokenizer, cleaned), max_input_length - len(prefix))
 
             # a generator lets translate_iterable stream and prefetch batches instead of materialising every chunk
-            all_input_tokens = (
-                self.tokenizer.Encode(
-                    f"<2{data['target_language']}> {chunk}",
-                    out_type=str,
-                )
-                for chunk in chunks
-            )
+            all_input_tokens = (prefix + chunk for chunk in chunks)
 
             results = list(self.translator.translate_iterable(
                 all_input_tokens,
