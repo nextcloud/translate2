@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 from collections.abc import Sequence
 from copy import deepcopy
 from time import perf_counter
@@ -48,14 +49,34 @@ def _tokenize(tokenizer: SentencePieceProcessor, text: str) -> list[_Piece]:
     return [_Piece(p.piece, p.surface, p.begin) for p in tokenizer.EncodeAsImmutableProto(text).pieces]
 
 
+def _continues_grapheme(prev: str, cur: str) -> bool:
+    """Return True if `cur` starts inside the grapheme cluster that `prev` ends in.
+
+    Covers combining marks (e.g. Thai, Indic and Khmer vowel signs), zero-width joiners,
+    variation selectors, emoji skin tone modifiers and regional indicator (flag) pairs.
+    """
+    if not prev or not cur:
+        return False
+    first, last = cur[0], prev[-1]
+    return (
+        unicodedata.category(first) in ("Mn", "Mc", "Me")
+        or first in "\u200d\ufe0e\ufe0f"
+        or "\U0001f3fb" <= first <= "\U0001f3ff"
+        or last == "\u200d"
+        or ("\U0001f1e6" <= last <= "\U0001f1ff" and "\U0001f1e6" <= first <= "\U0001f1ff")
+    )
+
+
 def _can_cut_before(pieces: Sequence[_Piece], i: int) -> bool:
-    """Return False if a cut before pieces[i] would split a character.
+    """Return False if a cut before pieces[i] would split a character or a grapheme cluster.
 
     Characters missing from the vocabulary are encoded as a run of byte pieces,
     and only the last piece of the run carries the character as its surface.
     """
     prev = pieces[i - 1]
-    return not (_BYTE_PIECE.fullmatch(prev.piece) and not prev.surface)
+    if _BYTE_PIECE.fullmatch(prev.piece) and not prev.surface:
+        return False
+    return not _continues_grapheme(prev.surface, pieces[i].surface)
 
 
 def _chunk_pieces(text: str, pieces: Sequence[_Piece], max_tokens: int) -> list[list[str]]:
