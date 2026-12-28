@@ -1,0 +1,51 @@
+# SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+name: Tests
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+
+    env:
+      TOKENIZER_URL: https://huggingface.co/Nextcloud-AI/madlad400-3b-mt-ct2-int8_float32/resolve/b8da9b9ff845763271d2d494128daf27de122ed3/spiece.model
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup python 3.11
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: |
+            requirements.txt
+            requirements.dev.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.dev.txt
+
+      # only the tokenizer, the tests do not need the model weights
+      - name: Download tokenizer
+        run: curl -fsSL --retry 3 -o "$RUNNER_TEMP/spiece.model" "$TOKENIZER_URL"
+
+      - name: Run tests
+        run: TRANSLATE2_TOKENIZER="$RUNNER_TEMP/spiece.model" python -m pytest -rs

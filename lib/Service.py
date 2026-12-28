@@ -10,6 +10,7 @@ import os
 import re
 from collections.abc import Sequence
 from copy import deepcopy
+from itertools import islice
 from time import perf_counter
 from typing import NamedTuple, TypedDict
 
@@ -17,15 +18,15 @@ import ctranslate2
 import regex
 from nc_py_api.ex_app import setup_nextcloud_logging
 from sentencepiece import SentencePieceProcessor
-from util import clean_text
 
 logger = logging.getLogger(os.environ["APP_ID"] + __name__)
 
 # Languages that do not use spaces between words
 _NO_SPACE_LANGUAGES = {"zh", "yue", "ja", "th", "my", "km", "lo", "bo", "dz", "shn"}
 
-# Max. sequence length of the MADLAD-400 MT models (arXiv:2309.04662, Table 13)
-_DEFAULT_MAX_INPUT_LENGTH = 256
+# Half the max. sequence length of the MADLAD-400 MT models (256, arXiv:2309.04662, Table 13):
+# with inputs close to 256 tokens the model tends to leave out whole sentences
+_DEFAULT_MAX_INPUT_LENGTH = 128
 
 # A sentence ends at a terminator (plus closing quotes/brackets) followed by whitespace, so that decimals
 # and URLs are not split, or at a terminator of a script that does not need whitespace after it:
@@ -33,7 +34,10 @@ _DEFAULT_MAX_INPUT_LENGTH = 256
 _SENTENCE_END = re.compile(
     r"[.!?][\"'\u201d\u2019)\]]*(?=\s)"
     r"|[\u3002\uff01\uff1f\uff61\u0964\u0965\u104b\u17d4\u17d5\u0f0d\u0f0e\u1362\u0589\u061f\u06d4]"
+    r"[\"'\u201d\u2019)\]\u300d\u300f\uff63\uff09\u3011\u300b]*"
 )
+# Line breaks plus the indentation of the next line, captured so that re.split() keeps them
+_LINE_BREAK = re.compile(r"((?:\r?\n)+[ \t]*)")
 _BYTE_PIECE = re.compile(r"<0x[0-9A-F]{2}>")
 _WORD_START = "\u2581"
 
@@ -174,13 +178,30 @@ class Service:
 
         try:
             start = perf_counter()
-            cleaned = clean_text(data["input"])
             max_input_length = self.config["inference"].get("max_input_length", _DEFAULT_MAX_INPUT_LENGTH)
             prefix = self.tokenizer.Encode(f"<2{data['target_language']}>", out_type=str)
-            chunks = _chunk_pieces(cleaned, _tokenize(self.tokenizer, cleaned), max_input_length - len(prefix))
+            # the model was trained with </s> after every input, but the CTranslate2 model config does not add it
+            # (add_source_eos is false) and SentencePiece does not add it by default
+            add_source_eos = self.config.get("add_source_eos", True)
+            suffix = [self.tokenizer.IdToPiece(self.tokenizer.eos_id())] if add_source_eos else []
+            max_tokens = max_input_length - len(prefix) - len(suffix)
+            if max_tokens < 1:
+                raise ServiceException(
+                    f"'max_input_length' is {max_input_length} but must be greater than {len(prefix) + len(suffix)}"
+                    " to leave room for text after the target language token"
+                    + (" and before the end of sequence token" if suffix else "")
+                )
+
+            # lines at even indices, the line breaks between them at odd indices
+            parts = _LINE_BREAK.split(data["input"].strip())
+            line_chunks = [
+                _chunk_pieces(line, _tokenize(self.tokenizer, line), max_tokens) if line.strip() else []
+                for line in parts[::2]
+            ]
+            chunks = [chunk for line in line_chunks for chunk in line]
 
             # a generator lets translate_iterable stream and prefetch batches instead of materialising every chunk
-            all_input_tokens = (prefix + chunk for chunk in chunks)
+            all_input_tokens = (prefix + chunk + suffix for chunk in chunks)
 
             results = list(self.translator.translate_iterable(
                 all_input_tokens,
@@ -192,11 +213,17 @@ class Service:
                 raise ServiceException("Empty result returned from translator")
 
             # todo: handle multiple hypotheses
-            translated_chunks = [self.tokenizer.Decode(r.hypotheses[0]) for r in results]
+            translated_chunks = (self.tokenizer.Decode(r.hypotheses[0]) for r in results)
 
-            translation = self._join_chunks(translated_chunks, data["target_language"])
+            parts[::2] = [
+                self._join_chunks(list(islice(translated_chunks, len(line))), data["target_language"])
+                for line in line_chunks
+            ]
+            translation = "".join(parts)
             elapsed = perf_counter() - start
             logger.info(f"time taken: {elapsed:.2f}s")
+        except ServiceException:
+            raise
         except Exception as e:
             raise ServiceException("Error translating the input text") from e
 

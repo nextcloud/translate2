@@ -7,7 +7,7 @@
 from types import SimpleNamespace
 
 import pytest
-from Service import Service, _chunk_pieces, _Piece, _tokenize
+from Service import Service, ServiceException, _chunk_pieces, _Piece, _tokenize
 
 
 def make_pieces(*surfaces: str) -> tuple[str, list[_Piece]]:
@@ -46,6 +46,13 @@ def test_decimal_point_is_not_a_sentence_boundary():
 def test_cuts_after_terminators_of_scripts_without_spaces(terminator):
     text, pieces = make_pieces("a", terminator, "b", "c")
     assert _chunk_pieces(text, pieces, 3) == [["a", terminator], ["b", "c"]]
+
+
+@pytest.mark.parametrize("closers", ["\u300d", "\u300f", "\uff09", "\u201d", "\u300d\uff09"])
+def test_keeps_closing_quotes_with_their_sentence(closers):
+    text, pieces = make_pieces("\u300c", "a", "\u3002", *closers, "b", "c")
+    size = 3 + len(closers)
+    assert _chunk_pieces(text, pieces, size) == [["\u300c", "a", "\u3002", *closers], ["b", "c"]]
 
 
 def test_never_cuts_inside_byte_fallback_run():
@@ -100,7 +107,7 @@ def test_real_tokenizer_chunks_fit_and_lose_nothing(tokenizer, text):
 
 
 class EchoTranslator:
-    """Returns every source unchanged, without the target language prefix."""
+    """Returns every source unchanged, without the target language prefix and the end of sequence token."""
 
     def __init__(self):
         self.sources: list[list[str]] = []
@@ -108,20 +115,92 @@ class EchoTranslator:
     def translate_iterable(self, source, **_):
         for tokens in source:
             self.sources.append(tokens)
-            yield SimpleNamespace(hypotheses=[tokens[tokens.index("<2de>") + 1:]])
+            end = -1 if tokens[-1] == "</s>" else len(tokens)
+            yield SimpleNamespace(hypotheses=[tokens[tokens.index("<2de>") + 1:end]])
+
+
+def echo_translate(tokenizer, text: str, max_input_length: int, **config) -> tuple[str, list[list[str]]]:
+    """Run Service.translate with an echoing model, return the translation and the model inputs."""
+    service = Service.__new__(Service)
+    service.config = {"inference": {"max_input_length": max_input_length}, **config}
+    service.tokenizer = tokenizer
+    translator = EchoTranslator()
+    service.translator = translator  # pyright: ignore[reportAttributeAccessIssue]
+    translation = service.translate({"origin_language": "detect_language", "input": text, "target_language": "de"})
+    return translation, translator.sources
 
 
 def test_translate_keeps_every_model_input_within_max_input_length(tokenizer):
-    service = Service.__new__(Service)
-    service.config = {"inference": {"max_input_length": 64}}
-    service.tokenizer = tokenizer
-    service.translator = EchoTranslator()
     text = " ".join(f"Sentence number {i} is about the regional transport budget." for i in range(40))
+    translation, sources = echo_translate(tokenizer, text, 64)
+    assert len(sources) > 1
+    assert all(len(tokens) <= 64 for tokens in sources)
+    assert all(tokens[-1] == "</s>" and tokens.count("</s>") == 1 for tokens in sources)
+    assert translation == text
 
-    translation = service.translate({"origin_language": "detect_language", "input": text, "target_language": "de"})
 
-    assert len(service.translator.sources) > 1
-    assert all(len(tokens) <= 64 for tokens in service.translator.sources)
+def test_translate_full_chunks_keep_their_last_token(tokenizer):
+    # one token per word, so the chunks fill max_input_length exactly: CTranslate2 would overwrite the
+    # last word with </s> if the chunk did not leave room for it
+    text = " ".join(["budget"] * 200)
+    translation, sources = echo_translate(tokenizer, text, 64)
+    assert sum(len(tokens) == 64 for tokens in sources) == 3
+    assert all(tokens[-2:] == ["\u2581budget", "</s>"] for tokens in sources)
+    assert translation == text
+
+
+@pytest.mark.parametrize("max_input_length", [-1, 0, 3])
+def test_translate_rejects_max_input_length_without_room_for_text(tokenizer, max_input_length):
+    with pytest.raises(ServiceException, match="max_input_length"):
+        echo_translate(tokenizer, "Hello world.", max_input_length)
+
+
+def test_translate_accepts_smallest_max_input_length(tokenizer):
+    translation, sources = echo_translate(tokenizer, "Hello Hello Hello", 4)
+    assert [len(tokens) for tokens in sources] == [4, 4, 4]
+    assert translation == "Hello Hello Hello"
+
+
+def test_translate_without_source_eos_uses_the_whole_max_input_length(tokenizer):
+    text = " ".join(["budget"] * 200)
+    translation, sources = echo_translate(tokenizer, text, 64, add_source_eos=False)
+    assert "</s>" not in {token for tokens in sources for token in tokens}
+    assert sum(len(tokens) == 64 for tokens in sources) == 3
+    assert translation == text
+
+
+def test_translate_without_source_eos_accepts_smaller_max_input_length(tokenizer):
+    translation, sources = echo_translate(tokenizer, "Hello Hello", 3, add_source_eos=False)
+    assert [len(tokens) for tokens in sources] == [3, 3]
+    assert translation == "Hello Hello"
+    message = "greater than 2 to leave room for text after the target language token$"
+    with pytest.raises(ServiceException, match=message):
+        echo_translate(tokenizer, "Hello", 2, add_source_eos=False)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "inputs"),
+    [
+        ("Shopping list\n- milk\n  - oat\n\nThe end.", "Shopping list\n- milk\n  - oat\n\nThe end.", 4),
+        ("One\r\n\r\nTwo", "One\r\n\r\nTwo", 2),
+        ("One\n \t\nTwo", "One\n \t\nTwo", 2),
+        ("\n One \n", "One", 1),
+        (" \n\n ", "", 0),
+        ("", "", 0),
+    ],
+    ids=["list", "crlf", "whitespace-line", "outer-whitespace", "only-newlines", "empty"],
+)
+def test_translate_sends_lines_separately_and_keeps_line_breaks(tokenizer, text, expected, inputs):
+    translation, sources = echo_translate(tokenizer, text, 64)
+    assert translation == expected
+    assert len(sources) == inputs
+
+
+def test_translate_keeps_line_breaks_around_a_line_split_into_chunks(tokenizer):
+    long_line = " ".join(f"Sentence number {i} is about the regional transport budget." for i in range(20))
+    text = f"Title\n\n{long_line}\nThe end."
+    translation, sources = echo_translate(tokenizer, text, 64)
+    assert len(sources) > 3
     assert translation == text
 
 
