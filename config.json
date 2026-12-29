@@ -22,7 +22,6 @@
         "max_decoding_length": 512,
         "sampling_temperature": 0.0001,
         "disable_unk": true,
-        "repetition_penalty": 1.2,
         "patience": 1.5
     }
 }
