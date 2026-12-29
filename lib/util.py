@@ -6,14 +6,10 @@
 
 import json
 import os
-import re
 
 from nc_py_api.ex_app import persistent_storage
 
 CONFIG_FILENAME = "config.json"
-
-def clean_text(text: str) -> str:
-    return re.sub(r"(\r?\n)+", " ", text).strip()
 
 
 def get_config_path() -> str:
