@@ -1,6 +1,6 @@
-fastapi
-ctranslate2
-huggingface_hub
-nc_py_api[app]>=0.22.0
-regex
-sentencepiece
+fastapi>=0.170.2
+ctranslate2>=4.9.5
+huggingface_hub>=2.8.0
+nc_py_api[app]>=0.31.0
+regex>=2026.12.31
+sentencepiece>=0.2.3

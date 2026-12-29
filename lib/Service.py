@@ -44,23 +44,25 @@ _WORD_START = "\u2581"
 
 class _Piece(NamedTuple):
     piece: str
-    surface: str
     begin: int
+    end: int
 
 
 def _tokenize(tokenizer: SentencePieceProcessor, text: str) -> list[_Piece]:
-    # copy the fields out: the proto pieces are invalid once the proto is garbage collected
-    return [_Piece(p.piece, p.surface, p.begin) for p in tokenizer.EncodeAsImmutableProto(text).pieces]
+    encoded = tokenizer.EncodeAsOffsetMapping(text)
+    return [
+        _Piece(piece, begin, end) for piece, (begin, end) in zip(encoded["pieces"], encoded["offsets"], strict=True)
+    ]
 
 
 def _can_cut_before(pieces: Sequence[_Piece], i: int, grapheme_starts: set[int]) -> bool:
     """Return False if a cut before pieces[i] would split a character or a grapheme cluster.
 
     Characters missing from the vocabulary are encoded as a run of byte pieces,
-    and only the last piece of the run carries the character as its surface.
+    and only the last piece of the run covers the character in the text.
     """
     prev = pieces[i - 1]
-    if _BYTE_PIECE.fullmatch(prev.piece) and not prev.surface:
+    if _BYTE_PIECE.fullmatch(prev.piece) and prev.begin == prev.end:
         return False
     return pieces[i].begin in grapheme_starts
 

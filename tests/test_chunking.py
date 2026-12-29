@@ -15,7 +15,7 @@ def make_pieces(*surfaces: str) -> tuple[str, list[_Piece]]:
     pieces, begin = [], 0
     for s in surfaces:
         piece = "\u2581" + s[1:] if s.startswith(" ") else s
-        pieces.append(_Piece(piece, s, begin))
+        pieces.append(_Piece(piece, begin, begin + len(s)))
         begin += len(s)
     return "".join(surfaces), pieces
 
@@ -57,13 +57,13 @@ def test_keeps_closing_quotes_with_their_sentence(closers):
 
 def test_never_cuts_inside_byte_fallback_run():
     pieces = [
-        _Piece("a", "a", 0),
-        _Piece("b", "b", 1),
-        _Piece("<0xF0>", "", 2),
-        _Piece("<0x93>", "", 2),
-        _Piece("<0x80>", "", 2),
-        _Piece("<0x80>", "\U00013000", 2),
-        _Piece("c", "c", 3),
+        _Piece("a", 0, 1),
+        _Piece("b", 1, 2),
+        _Piece("<0xF0>", 2, 2),
+        _Piece("<0x93>", 2, 2),
+        _Piece("<0x80>", 2, 2),
+        _Piece("<0x80>", 2, 3),
+        _Piece("c", 3, 4),
     ]
     chunks = _chunk_pieces("ab\U00013000c", pieces, 4)
     assert chunks == [["a", "b"], ["<0xF0>", "<0x93>", "<0x80>", "<0x80>"], ["c"]]

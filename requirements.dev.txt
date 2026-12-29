@@ -1,6 +1,6 @@
 -r requirements.txt
 
-pyright
-ruff
-pre-commit
-pytest
+pyright>=1.1.414
+ruff>=0.17.8
+pre-commit>=4.7.0
+pytest>=9.2.0
